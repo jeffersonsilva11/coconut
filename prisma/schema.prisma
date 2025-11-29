@@ -1,0 +1,293 @@
+// Coconut WhatsApp API - Database Schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  OPERATOR
+  VIEWER
+}
+
+enum Plan {
+  CORE
+  STARTER
+  PRO
+  ENTERPRISE
+}
+
+enum InstanceStatus {
+  DISCONNECTED
+  CONNECTING
+  CONNECTED
+  QR_CODE
+  FAILED
+}
+
+enum MessageDirection {
+  SENT
+  RECEIVED
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  BUTTON
+  LIST
+  LOCATION
+  CONTACT
+}
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String
+  name          String?
+  role          UserRole @default(OPERATOR)
+  plan          Plan     @default(CORE)
+
+  // Limits per plan
+  maxInstances      Int @default(1)
+  maxMessagesPerDay Int @default(100)
+  dataRetentionDays Int @default(7)
+
+  // Billing
+  stripeCustomerId   String?
+  subscriptionId     String?
+  subscriptionStatus String?
+
+  apiKeys   ApiKey[]
+  instances Instance[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+}
+
+model ApiKey {
+  id     String @id @default(uuid())
+  key    String @unique // sk_live_xxxxx or sk_test_xxxxx
+  name   String
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // RBAC
+  permissions Json // { instances: ["id1", "id2"], canCreate: true, ... }
+
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  isActive   Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([key])
+  @@index([userId])
+}
+
+model Instance {
+  id     String @id @default(uuid())
+  name   String
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // WhatsApp connection
+  phoneNumber  String?
+  status       InstanceStatus @default(DISCONNECTED)
+  qrCode       String?
+  qrCodeExpiry DateTime?
+
+  // Session data (encrypted)
+  sessionData Json?
+
+  // Metadata
+  platform     String? // android, ios
+  batteryLevel Int?
+
+  // Health
+  lastMessageAt  DateTime?
+  lastReconnect  DateTime?
+  reconnectCount Int           @default(0)
+  errorCount24h  Int           @default(0)
+
+  messages Message[]
+  webhooks Webhook[]
+  pools    PoolInstance[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+}
+
+model Message {
+  id         String           @id @default(uuid())
+  instanceId String
+  instance   Instance         @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  // Message data
+  messageId String          @unique // WhatsApp message ID
+  phone     String
+  direction MessageDirection
+  type      MessageType
+  status    MessageStatus   @default(PENDING)
+
+  // Content
+  text     String?
+  mediaUrl String?
+  caption  String?
+  metadata Json? // buttons, lists, etc
+
+  // Timestamps
+  createdAt   DateTime  @default(now())
+  sentAt      DateTime?
+  deliveredAt DateTime?
+  readAt      DateTime?
+  failedAt    DateTime?
+
+  // Error tracking
+  errorMessage String?
+  retryCount   Int     @default(0)
+
+  @@index([instanceId, createdAt])
+  @@index([phone])
+  @@index([status])
+  @@index([direction])
+}
+
+model Webhook {
+  id         String   @id @default(uuid())
+  instanceId String
+  instance   Instance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  url    String
+  events String[] // ["message.received", "message.sent", etc]
+  secret String? // For signature verification
+
+  // Health
+  isActive     Boolean   @default(true)
+  lastSuccess  DateTime?
+  lastFailure  DateTime?
+  failureCount Int       @default(0)
+  avgLatency   Int? // ms
+
+  // Retry config
+  maxRetries   Int    @default(3)
+  retryBackoff String @default("exponential")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([instanceId])
+}
+
+model Pool {
+  id     String @id @default(uuid())
+  name   String
+  userId String
+
+  strategy String  @default("round-robin") // round-robin, least-busy, random
+  failover Boolean @default(true)
+
+  instances PoolInstance[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model PoolInstance {
+  id         String   @id @default(uuid())
+  poolId     String
+  pool       Pool     @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  instanceId String
+  instance   Instance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  priority Int     @default(1)
+  weight   Int     @default(1)
+  isActive Boolean @default(true)
+
+  // Stats
+  messagesSent24h Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([poolId, instanceId])
+  @@index([poolId])
+}
+
+model QueueJob {
+  id         String  @id @default(uuid())
+  jobId      String  @unique // BullMQ job ID
+  instanceId String?
+  userId     String
+
+  type   String // bulk-send, scheduled-send
+  status String // queued, processing, completed, failed
+
+  // Progress
+  totalMessages  Int
+  sentMessages   Int @default(0)
+  failedMessages Int @default(0)
+
+  // Config
+  options Json
+
+  // Timing
+  scheduledFor        DateTime?
+  startedAt           DateTime?
+  completedAt         DateTime?
+  estimatedCompletion DateTime?
+
+  // Error tracking
+  errors Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+  @@index([scheduledFor])
+}
+
+// Aggregated analytics (for fast queries)
+model DailyStats {
+  id         String   @id @default(uuid())
+  instanceId String
+  date       DateTime @db.Date
+
+  messagesSent      Int @default(0)
+  messagesReceived  Int @default(0)
+  messagesDelivered Int @default(0)
+  messagesRead      Int @default(0)
+  messagesFailed    Int @default(0)
+
+  avgResponseTime Int? // seconds
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([instanceId, date])
+  @@index([instanceId, date])
+}

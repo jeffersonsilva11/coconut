@@ -1,0 +1,68 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: coconut-postgres
+    environment:
+      POSTGRES_USER: coconut
+      POSTGRES_PASSWORD: coconut_secret
+      POSTGRES_DB: coconut_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coconut"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - coconut-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: coconut-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - coconut-network
+
+  api:
+    build: .
+    container_name: coconut-api
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://coconut:coconut_secret@postgres:5432/coconut_db
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: your_jwt_secret_change_this_in_production
+      PORT: 3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./sessions:/app/sessions
+      - ./logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - coconut-network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  coconut-network:
+    driver: bridge
